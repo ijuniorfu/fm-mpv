@@ -290,24 +290,30 @@ static bool is_android_dolby_vision_direct_output_active(struct MPContext *mpctx
     return mpctx->video_out && mpctx->video_out->extra.native_dovi_sink;
 }
 
-static bool retry_android_dovi_fel(struct MPContext *mpctx, struct track *track)
+static bool retry_android_dovi_p7(struct MPContext *mpctx, struct track *track)
 {
     if (!track || !track->stream || !track->stream->codec)
         return false;
     const struct mp_codec_params *codec = track->stream->codec;
     bool native_only = codec->prefer_android_dovi_p7 &&
                        !codec->try_android_dovi_fel;
-    if (mpctx->opts->vo->android_dovi_fel != ANDROID_DOVI_FEL_AUTO ||
-        (!track_requires_android_dovi_fel(mpctx, track) && !native_only) ||
+    bool dual_fel = mpctx->opts->vo->android_dovi_fel == ANDROID_DOVI_FEL_AUTO &&
+                    track_requires_android_dovi_fel(mpctx, track);
+    if ((!dual_fel && !native_only) ||
         !mpctx->playing || mpctx->playlist->current != mpctx->playing ||
         !mpctx->demuxer || track->demuxer != mpctx->demuxer ||
         !mpctx->demuxer->seekable || mpctx->stop_play)
         return false;
 
+    // Closing an fdclose stream consumes the descriptor needed for a reopen.
+    const char *url = mpctx->stream_open_filename;
+    if (url && strncmp(url, "fdclose://", sizeof("fdclose://") - 1) == 0)
+        return false;
+
     MP_WARN(mpctx, "Profile 7 playback failed; reopening with the configured "
                    "Dolby Vision demux policy.\n");
-    mpctx->android_dovi_fel_retry_entry = mpctx->playing->id;
-    mpctx->android_dovi_fel_retry_pts = mpctx->shown_vframes > 0
+    mpctx->android_dovi_p7_retry_entry = mpctx->playing->id;
+    mpctx->android_dovi_p7_retry_pts = mpctx->shown_vframes > 0
         ? get_current_time(mpctx) : MP_NOPTS_VALUE;
     mpctx->playing->reloading = true;
     mpctx->stop_play = PT_CURRENT_ENTRY;
@@ -318,8 +324,9 @@ static bool retry_android_dovi_fel(struct MPContext *mpctx, struct track *track)
 static void handle_video_init_failure(struct MPContext *mpctx,
                                       struct track *track)
 {
-    if ((mpctx->stop_play == PT_CURRENT_ENTRY && mpctx->android_dovi_fel_retry_entry) ||
-        retry_android_dovi_fel(mpctx, track))
+    if ((mpctx->stop_play == PT_CURRENT_ENTRY &&
+         mpctx->android_dovi_p7_retry_entry) ||
+        retry_android_dovi_p7(mpctx, track))
         return;
     if (!mpctx->stop_play && track_requires_android_dovi_fel(mpctx, track)) {
         mpctx->error_playing = MPV_ERROR_VO_INIT_FAILED;
@@ -579,7 +586,7 @@ static struct vo *init_video_out_for_track(struct MPContext *mpctx,
             return vo;
         MP_WARN(mpctx, "Direct Dolby Vision output is unavailable; "
                        "falling back to the configured video output.\n");
-        if (retry_android_dovi_fel(mpctx, track))
+        if (retry_android_dovi_p7(mpctx, track))
             return NULL;
         mpctx->android_dolby_vision_direct_failed_track = track;
     }
@@ -1041,7 +1048,7 @@ static bool fallback_from_android_dolby_vision_direct(
         !should_use_android_dolby_vision_direct_output(mpctx, track))
         return false;
 
-    if (retry_android_dovi_fel(mpctx, track))
+    if (retry_android_dovi_p7(mpctx, track))
         return true;
 
     MP_WARN(mpctx, "Direct Dolby Vision output failed; retrying this track "
@@ -1832,7 +1839,7 @@ void write_video(struct MPContext *mpctx)
 
 error:
     if (require_fel) {
-        if (retry_android_dovi_fel(mpctx, track))
+        if (retry_android_dovi_p7(mpctx, track))
             return;
         MP_ERR(mpctx, "Required Profile 7 FEL playback failed.\n");
         mpctx->error_playing = MPV_ERROR_VO_INIT_FAILED;
