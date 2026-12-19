@@ -85,6 +85,7 @@ struct track {
     bool selected;
 };
 struct vo_chain {
+    double dovi_fel_wait_deadline;
     struct track *track;
     bool is_coverart;
     struct mp_pin *filter_src;
@@ -108,6 +109,7 @@ struct MPContext {
     const char *stream_open_filename;
     int64_t android_dovi_p7_retry_entry;
     double android_dovi_p7_retry_pts;
+    const char *android_dovi_p7_retry_reason;
     int shown_vframes;
     int stop_play, play_dir, video_status, audio_status;
     struct seek_params seek, current_seek;
@@ -889,7 +891,7 @@ static void test_dolby_vision_fel_output(void)
     codec.prefer_android_dovi_p7 = true;
     direct_wanted = dovi_output_init_failed = true;
     ctx.stream_open_filename = "fdclose://10";
-    assert(!retry_android_dovi_p7(&ctx, &track));
+    assert(!retry_android_dovi_p7(&ctx, &track, "Test failure"));
     assert(!ctx.stop_play && !entry.reloading);
 
     ctx.stream_open_filename = "movie.mkv";
@@ -904,8 +906,11 @@ static void test_dolby_vision_fel_output(void)
     assert(!ctx.ao_chain);
     ctx.stop_play = 0;
     ctx.shown_vframes = 1;
-    assert(retry_android_dovi_p7(&ctx, &track));
+    assert(!ctx.android_dovi_p7_retry_reason);
+    codec.try_android_dovi_fel = true;
+    assert(retry_android_dovi_p7(&ctx, &track, "Missing enhancement picture"));
     assert(ctx.android_dovi_p7_retry_pts == get_current_time(&ctx));
+    assert(!strcmp(ctx.android_dovi_p7_retry_reason, "Missing enhancement picture"));
     direct_wanted = dovi_output_init_failed = false;
 }
 

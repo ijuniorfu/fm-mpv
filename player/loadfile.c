@@ -2185,6 +2185,8 @@ static void play_current_file(struct MPContext *mpctx)
     double dovi_p7_retry_pts = dovi_p7_retry
         ? mpctx->android_dovi_p7_retry_pts : MP_NOPTS_VALUE;
     mpctx->android_dovi_p7_retry_entry = 0;
+    if (!dovi_p7_retry)
+        mpctx->android_dovi_p7_retry_reason = NULL;
 
     mpctx->filename = talloc_strdup(NULL, mpctx->playing->filename);
     mpctx->stream_open_filename = mpctx->filename;

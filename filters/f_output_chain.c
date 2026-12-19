@@ -459,6 +459,34 @@ const char *mp_output_chain_get_el_decoder_name(struct mp_output_chain *c)
     return p->el_pair ? mp_enhancement_pair_get_decoder_name(p->el_pair->f) : NULL;
 }
 
+bool mp_output_chain_waiting_for_el(struct mp_output_chain *c, unsigned int *paired)
+{
+    struct chain *p = c->f->priv;
+    return p->el_pair && mp_enhancement_pair_waiting(p->el_pair->f, paired);
+}
+
+void mp_output_chain_begin_fel_seek(struct mp_output_chain *c, double pts)
+{
+    struct chain *p = c->f->priv;
+    if (p->el_pair)
+        mp_enhancement_pair_begin_seek(p->el_pair->f, pts);
+}
+
+bool mp_output_chain_recover_fel_seek(struct mp_output_chain *c)
+{
+    struct chain *p = c->f->priv;
+    return p->el_pair && mp_enhancement_pair_recover_seek(p->el_pair->f);
+}
+
+const char *mp_output_chain_get_dovi_fel_failure(struct mp_output_chain *c)
+{
+    struct chain *p = c->f->priv;
+    if (!p->el_pair)
+        return "Enhancement decoder initialization failed";
+    const char *failure = mp_enhancement_pair_failure(p->el_pair->f);
+    return failure ? failure : "Enhancement pairing failed";
+}
+
 void mp_output_chain_set_el_stream(struct mp_output_chain *c,
                                    struct sh_stream *el_sh)
 {

@@ -601,7 +601,8 @@ bluray_rate = executable('bluray-rate', ['bluray_rate.c', bluray_rate_header])
 test('bluray-rate', bluray_rate)
 
 dovi_bsf_header = custom_target('dovi-bsf-functions',
-    input: files('../demux/dovi_split.c', '../demux/demux.h', '../demux/demux_mkv.c'),
+    input: files('../demux/dovi_split.c', '../demux/demux.h',
+                 '../demux/demux_mkv.c', '../demux/demux_lavf.c'),
     depend_files: files('vo_android_frame.py'),
     output: 'dovi_bsf_functions.h',
     command: [python, files('dovi_bsf.py'), '--generate', '@OUTPUT@'])
@@ -622,7 +623,7 @@ dovi_fel = executable('dovi-fel', ['dovi_fel.c', dovi_fel_header])
 test('dovi-fel', dovi_fel)
 
 dovi_fel_pairing_header = custom_target('dovi-fel-pairing-functions',
-    input: files('../filters/f_enhancement_pair.c'),
+    input: files('../filters/f_enhancement_pair.c', '../player/video.c'),
     depend_files: files('vo_android_frame.py'),
     output: 'dovi_fel_pairing_functions.h',
     command: [python, files('dovi_fel.py'), '--generate-pairing', '@OUTPUT@'])

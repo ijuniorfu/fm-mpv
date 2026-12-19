@@ -2,6 +2,7 @@
 #undef NDEBUG
 #include <assert.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -16,9 +17,20 @@
     (array)[(num)++] = (val); \
 } while (0)
 
+enum { PL_COLOR_SYSTEM_BT_2020_NC = 1 };
+enum { PL_COLOR_PRIM_BT_2020 = 1 };
+enum { PL_COLOR_TRC_PQ = 1 };
+
+struct mp_image_params {
+    bool no_enhancement_layer;
+    struct { int sys; } repr;
+    struct { int primaries, transfer; } color;
+};
+
 struct mp_image {
     double pts;
-    struct { bool no_enhancement_layer; } params;
+    bool p81, dovi;
+    struct mp_image_params params;
     struct mp_image *enhancement_layer;
 };
 
@@ -72,9 +84,58 @@ static void mp_decoder_wrapper_control(void *dec, int op, bool *failed)
 
 static void mp_filter_internal_mark_failed(struct mp_filter *f) { f->failed = true; }
 static void mp_filter_internal_mark_progress(struct mp_filter *f) {}
-static void inherit_dovi_from_el(struct mp_image *bl, struct mp_image *el) {}
+static void mp_filter_wakeup(struct mp_filter *f) {}
+static void inherit_dovi_from_el(struct mp_image *bl, struct mp_image *el)
+{
+    bl->dovi |= el->dovi;
+}
 static bool dovi_needs_el_pixels(const struct mp_image *bl) { return true; }
-static bool valid_fel_pair(const struct mp_image *bl, const struct mp_image *el) { return true; }
+static bool valid_fel_pair(const struct mp_image *bl, const struct mp_image *el)
+{
+    return bl->dovi;
+}
+static bool mp_image_convert_dovi_to_p81(struct mp_image *image)
+{
+    if (!image->dovi)
+        return false;
+    image->p81 = true;
+    return true;
+}
+
+struct mp_output_chain { struct mp_filter *pair; };
+struct demux_reader_state { bool underrun; int64_t fw_bytes; };
+struct demuxer { struct demux_reader_state state; };
+struct track { struct demuxer *demuxer; };
+struct vo_chain {
+    struct mp_output_chain *filter;
+    struct track *track;
+    double dovi_fel_wait_deadline;
+    unsigned int dovi_fel_pairs;
+};
+struct MPOpts { bool pause; };
+struct MPContext { struct MPOpts *opts; double timeout; };
+static double now;
+static double mp_time_sec(void) { return now; }
+static void mp_set_timeout(struct MPContext *ctx, double timeout)
+{
+    ctx->timeout = timeout;
+}
+static void demux_get_reader_state(struct demuxer *d, struct demux_reader_state *state)
+{
+    *state = d->state;
+}
+bool mp_enhancement_pair_waiting(struct mp_filter *f, unsigned int *paired);
+bool mp_enhancement_pair_recover_seek(struct mp_filter *f);
+static bool mp_output_chain_recover_fel_seek(struct mp_output_chain *chain)
+{
+    return mp_enhancement_pair_recover_seek(chain->pair);
+}
+
+static bool mp_output_chain_waiting_for_el(struct mp_output_chain *chain,
+                                          unsigned int *paired)
+{
+    return mp_enhancement_pair_waiting(chain->pair, paired);
+}
 
 #include "dovi_fel_pairing_functions.h"
 
@@ -84,7 +145,34 @@ static void queue_frame(struct mp_pin *pin, double pts)
     struct mp_image *img = calloc(1, sizeof(*img));
     assert(img);
     img->pts = pts;
+    img->dovi = true;
     pin->frames[pin->count++] = img;
+}
+
+static void queue_hdr10_frame(struct mp_pin *pin, double pts)
+{
+    queue_frame(pin, pts);
+    struct mp_image *img = pin->frames[pin->count - 1];
+    img->dovi = false;
+    img->params.repr.sys = PL_COLOR_SYSTEM_BT_2020_NC;
+    img->params.color.primaries = PL_COLOR_PRIM_BT_2020;
+    img->params.color.transfer = PL_COLOR_TRC_PQ;
+}
+
+static void expect_base_layer(struct mp_filter *f, struct mp_pin *out,
+                              double pts, bool p81)
+{
+    pair_process(f);
+    assert(!f->failed && out->written && out->output.type == MP_FRAME_VIDEO);
+    struct mp_image *img = out->output.data;
+    assert(img->pts == pts && img->p81 == p81 && !img->enhancement_layer);
+    if (!p81) {
+        assert(!img->dovi && img->params.repr.sys == PL_COLOR_SYSTEM_BT_2020_NC);
+        assert(img->params.color.primaries == PL_COLOR_PRIM_BT_2020);
+        assert(img->params.color.transfer == PL_COLOR_TRC_PQ);
+    }
+    talloc_free(img);
+    out->written = false;
 }
 
 static void expect_pair(struct mp_filter *f, struct mp_pin *out, double pts)
@@ -93,7 +181,8 @@ static void expect_pair(struct mp_filter *f, struct mp_pin *out, double pts)
         pair_process(f);
     assert(!f->failed && out->written && out->output.type == MP_FRAME_VIDEO);
     struct mp_image *img = out->output.data;
-    assert(img && img->enhancement_layer);
+    assert(img && img->dovi && img->enhancement_layer);
+    assert(!img->p81);
     assert(img->pts == pts && img->enhancement_layer->pts == pts);
     talloc_free(img);
     out->written = false;
@@ -129,6 +218,146 @@ int main(void)
     queue_frame(&el, 79.2461);
     pair_process(&f);
     assert(f.failed && !out.written);
+    assert(!strcmp(mp_enhancement_pair_failure(&f), "Missing enhancement picture"));
+    pair_reset(&f);
+    free(state.bl_pending);
+    free(state.el_pending);
+
+    // A missing EL leaves BL held and schedules a wake even without input.
+    bl = el = out = (struct mp_pin){0};
+    state = (struct priv){.el_in = &el, .require_fel = true};
+    f.failed = false;
+    struct mp_output_chain output = {.pair = &f};
+    struct demuxer demux = {0};
+    struct track track = {.demuxer = &demux};
+    struct vo_chain video = {.filter = &output, .track = &track};
+    struct MPOpts opts = {0};
+    struct MPContext ctx = {.opts = &opts};
+    queue_frame(&bl, 40);
+    pair_process(&f);
+    assert(!dovi_fel_wait_expired(&ctx, &video) && ctx.timeout == 5);
+    now = 4;
+    assert(!dovi_fel_wait_expired(&ctx, &video) && ctx.timeout == 1);
+    now = 5;
+    assert(dovi_fel_wait_expired(&ctx, &video));
+    opts.pause = true;
+    assert(!dovi_fel_wait_expired(&ctx, &video) && !video.dovi_fel_wait_deadline);
+    opts.pause = false;
+    demux.state.underrun = true;
+    assert(!dovi_fel_wait_expired(&ctx, &video) && !video.dovi_fel_wait_deadline);
+    demux.state.fw_bytes = 1;
+    assert(!dovi_fel_wait_expired(&ctx, &video) && ctx.timeout == 5);
+    queue_frame(&el, 40);
+    expect_pair(&f, &out, 40);
+    assert(!dovi_fel_wait_expired(&ctx, &video) && !video.dovi_fel_wait_deadline);
+    pair_reset(&f);
+    queue_frame(&bl, 10);
+    queue_frame(&el, 10.04);
+    pair_process(&f);
+    assert(!out.written && !f.failed);
+    assert(!dovi_fel_wait_expired(&ctx, &video) && !video.dovi_fel_wait_deadline);
+    queue_frame(&bl, 10.04);
+    expect_pair(&f, &out, 10.04);
+
+    pair_reset(&f);
+    bl = el = out = (struct mp_pin){0};
+    mp_enhancement_pair_begin_seek(&f, 40);
+    queue_frame(&bl, 40);
+    queue_frame(&el, 40);
+    expect_pair(&f, &out, 40);
+    assert(state.seek_mode == FEL_SEEK_NONE);
+
+    pair_reset(&f);
+    mp_enhancement_pair_begin_seek(&f, 80);
+    queue_frame(&bl, 79.92);
+    queue_frame(&el, 79.92);
+    expect_pair(&f, &out, 79.92);
+    assert(state.seek_mode == FEL_SEEK_PAIRING);
+    queue_frame(&bl, 79.96); // preroll before the requested position
+    queue_frame(&bl, 80);
+    queue_frame(&el, 80.04);
+    expect_base_layer(&f, &out, 80, true);
+    queue_frame(&bl, 80.04);
+    expect_pair(&f, &out, 80.04);
+    assert(state.seek_mode == FEL_SEEK_NONE);
+
+    pair_reset(&f);
+    mp_enhancement_pair_begin_seek(&f, 10);
+    queue_frame(&bl, 10);
+    pair_process(&f);
+    assert(!out.written && mp_enhancement_pair_recover_seek(&f));
+    expect_base_layer(&f, &out, 10, true);
+    queue_frame(&bl, 10.04);
+    queue_frame(&el, 10.04);
+    expect_pair(&f, &out, 10.04);
+
+    // The separate EL carries the RPU and returns later than the seek target.
+    for (int preroll = 0; preroll < 2; preroll++) {
+        pair_reset(&f);
+        bl = el = out = (struct mp_pin){0};
+        mp_enhancement_pair_begin_seek(&f, 40.50);
+        if (preroll) {
+            queue_hdr10_frame(&bl, 39.48);
+            queue_frame(&el, 39.48);
+            expect_pair(&f, &out, 39.48);
+        }
+        unsigned int pairs = state.fel_pairs;
+        queue_frame(&el, 42.042);
+        queue_hdr10_frame(&bl, 40.50);
+        expect_base_layer(&f, &out, 40.50, false);
+        queue_hdr10_frame(&bl, 40.54);
+        expect_base_layer(&f, &out, 40.54, false);
+        assert(state.fel_pairs == pairs);
+        queue_hdr10_frame(&bl, 42.042);
+        expect_pair(&f, &out, 42.042);
+        assert(state.seek_mode == FEL_SEEK_NONE && state.fel_pairs == pairs + 1);
+        queue_hdr10_frame(&bl, 42.084);
+        queue_frame(&el, 42.084);
+        expect_pair(&f, &out, 42.084);
+        assert(state.fel_pairs == pairs + 2);
+    }
+
+    // With no EL decoded yet, wait before outputting the first HDR10 frame.
+    pair_reset(&f);
+    bl = el = out = (struct mp_pin){0};
+    mp_enhancement_pair_begin_seek(&f, 40.50);
+    queue_hdr10_frame(&bl, 40.50);
+    pair_process(&f);
+    assert(!out.written && mp_enhancement_pair_recover_seek(&f));
+    expect_base_layer(&f, &out, 40.50, false);
+    queue_hdr10_frame(&bl, 40.54);
+    expect_base_layer(&f, &out, 40.54, false);
+    queue_hdr10_frame(&bl, 42.042);
+    queue_frame(&el, 40.50); // late EL for a BL frame already emitted
+    queue_frame(&el, 42.042);
+    expect_pair(&f, &out, 42.042);
+
+    // A second seek discards the future EL kept during HDR10 playback.
+    pair_reset(&f);
+    bl = el = out = (struct mp_pin){0};
+    mp_enhancement_pair_begin_seek(&f, 40.50);
+    queue_hdr10_frame(&bl, 40.50);
+    queue_frame(&el, 42.042);
+    expect_base_layer(&f, &out, 40.50, false);
+    assert(state.num_el_pending == 1);
+    pair_reset(&f);
+    assert(state.seek_mode == FEL_SEEK_NONE && !state.num_el_pending);
+    mp_enhancement_pair_begin_seek(&f, 30);
+    queue_hdr10_frame(&bl, 30);
+    queue_frame(&el, 30);
+    expect_pair(&f, &out, 30);
+
+    // A frame without RPU still needs valid HDR10 signaling to be emitted.
+    pair_reset(&f);
+    bl = el = out = (struct mp_pin){0};
+    mp_enhancement_pair_begin_seek(&f, 40.50);
+    queue_frame(&bl, 40.50);
+    bl.frames[0]->dovi = false;
+    pair_process(&f);
+    assert(!out.written && mp_enhancement_pair_recover_seek(&f));
+    pair_process(&f);
+    assert(f.failed && !out.written);
+    assert(!strcmp(mp_enhancement_pair_failure(&f), "Missing enhancement picture"));
     pair_reset(&f);
     free(state.bl_pending);
     free(state.el_pending);

@@ -47,6 +47,15 @@ struct priv {
     bool el_seen;
     bool paired;
     bool require_fel;
+    bool waiting_for_el;
+    enum {
+        FEL_SEEK_NONE,
+        FEL_SEEK_PAIRING,
+        FEL_SEEK_BASE_LAYER,
+    } seek_mode;
+    bool seek_timed_out;
+    double seek_pts;
+    const char *failure;
     unsigned int fel_pairs;
     unsigned int mel_pairs;
     unsigned int stale_el;
@@ -146,6 +155,14 @@ static bool valid_fel_pair(const struct mp_image *bl, const struct mp_image *el)
             bl->w / 2 == el->w && bl->h / 2 == el->h);
 }
 
+static bool is_hdr10_base_layer(const struct mp_image *bl)
+{
+    const struct mp_image_params *params = &bl->params;
+    return !bl->dovi && params->repr.sys == PL_COLOR_SYSTEM_BT_2020_NC &&
+           params->color.primaries == PL_COLOR_PRIM_BT_2020 &&
+           params->color.transfer == PL_COLOR_TRC_PQ;
+}
+
 static void pair_process(struct mp_filter *f)
 {
     struct priv *p = f->priv;
@@ -154,6 +171,7 @@ static void pair_process(struct mp_filter *f)
 
     if (p->require_fel && !mp_pin_in_needs_data(out))
         return;
+    p->waiting_for_el = false;
     int limit = p->require_fel ? FEL_QUEUE_MAX : QUEUE_MAX;
     drain_pin(f, in, &p->bl_pending, &p->num_bl_pending, &p->bl_eof, limit);
     drain_pin(f, p->el_in, &p->el_pending, &p->num_el_pending, &p->el_eof, limit);
@@ -162,6 +180,7 @@ static void pair_process(struct mp_filter *f)
         mp_decoder_wrapper_control(p->el_dec, VDCTRL_CHECK_FORCED_EOF, &failed);
         if (failed) {
             MP_ERR(f, "Profile 7 FEL enhancement decoder stopped.\n");
+            p->failure = "Enhancement decoder stopped";
             mp_filter_internal_mark_failed(f);
             return;
         }
@@ -187,6 +206,7 @@ static void pair_process(struct mp_filter *f)
             (bl->pts == MP_NOPTS_VALUE || (p->num_el_pending > 0 &&
              p->el_pending[0]->pts == MP_NOPTS_VALUE))) {
             MP_ERR(f, "Profile 7 FEL frame is missing its PTS.\n");
+            p->failure = "Missing layer timestamp";
             mp_filter_internal_mark_failed(f);
             return;
         }
@@ -208,6 +228,7 @@ static void pair_process(struct mp_filter *f)
             inherit_dovi_from_el(bl, el);
             if (p->require_fel && !valid_fel_pair(bl, el)) {
                 MP_ERR(f, "Invalid Profile 7 FEL pair at PTS %.6f\n", bl->pts);
+                p->failure = "Invalid enhancement pair";
                 talloc_free(bl);
                 talloc_free(el);
                 mp_filter_internal_mark_failed(f);
@@ -221,6 +242,14 @@ static void pair_process(struct mp_filter *f)
                 bl->enhancement_layer = el;
             }
             p->paired = true;
+            if (p->seek_mode != FEL_SEEK_NONE && bl->pts >= p->seek_pts) {
+                if (p->seek_mode == FEL_SEEK_BASE_LAYER) {
+                    MP_VERBOSE(f, "Profile 7 layers matched at PTS %.6f.\n",
+                               bl->pts);
+                }
+                p->seek_mode = FEL_SEEK_NONE;
+                p->seek_timed_out = false;
+            }
             mp_pin_in_write(out, MAKE_FRAME(MP_FRAME_VIDEO, bl));
             continue;
         }
@@ -231,18 +260,41 @@ static void pair_process(struct mp_filter *f)
                        (p->num_el_pending > 0 && cmp > 0) ||
                        (!p->require_fel && p->num_bl_pending >= limit &&
                         p->el_seen);
-        if (!give_up)
+        if (p->seek_mode != FEL_SEEK_NONE && bl->pts >= p->seek_pts &&
+            (give_up || p->seek_mode == FEL_SEEK_BASE_LAYER || p->seek_timed_out))
+        {
+            // Separate EL tracks can carry the only RPU. Their HDR10 BL needs
+            // no Dolby Vision mapping while we wait for the next matching EL.
+            bool p81 = mp_image_convert_dovi_to_p81(bl);
+            if (p81 || is_hdr10_base_layer(bl)) {
+                if (p->seek_mode != FEL_SEEK_BASE_LAYER) {
+                    MP_VERBOSE(f, "Using %s while waiting for matching EL.\n",
+                               p81 ? "Profile 8.1" : "the HDR10 base layer");
+                }
+                p->seek_mode = FEL_SEEK_BASE_LAYER;
+                p->seek_timed_out = false;
+                take_head(&p->bl_pending, &p->num_bl_pending);
+                mp_pin_in_write(out, MAKE_FRAME(MP_FRAME_VIDEO, bl));
+                continue;
+            }
+        }
+        give_up |= p->seek_timed_out;
+        if (!give_up) {
+            p->waiting_for_el = p->require_fel;
             return;
+        }
 
         if (p->require_fel) {
             // After a seek, separate layers can reach their first decodable
             // picture at different PTS. Output starts at the first pair.
-            if (!p->paired && p->num_el_pending > 0 && cmp > 0) {
+            if ((p->seek_mode == FEL_SEEK_PAIRING && bl->pts < p->seek_pts) ||
+                (!p->paired && p->num_el_pending > 0 && cmp > 0)) {
                 pop_head(&p->bl_pending, &p->num_bl_pending);
                 mp_filter_internal_mark_progress(f);
                 continue;
             }
             MP_ERR(f, "Profile 7 FEL residual missing at PTS %.6f\n", bl->pts);
+            p->failure = "Missing enhancement picture";
             mp_filter_internal_mark_failed(f);
             return;
         }
@@ -271,6 +323,10 @@ static void pair_reset(struct mp_filter *f)
     p->el_eof = false;
     p->el_seen = false;
     p->paired = false;
+    p->waiting_for_el = false;
+    p->seek_mode = FEL_SEEK_NONE;
+    p->seek_timed_out = false;
+    p->failure = NULL;
 }
 
 static void pair_destroy(struct mp_filter *f)
@@ -298,6 +354,38 @@ const char *mp_enhancement_pair_get_decoder_name(struct mp_filter *f)
 {
     struct priv *p = f->priv;
     return mp_decoder_wrapper_get_codec_name(p->el_dec);
+}
+
+bool mp_enhancement_pair_waiting(struct mp_filter *f, unsigned int *paired)
+{
+    struct priv *p = f->priv;
+    *paired = p->fel_pairs + p->mel_pairs;
+    return p->waiting_for_el && !p->failure;
+}
+
+void mp_enhancement_pair_begin_seek(struct mp_filter *f, double pts)
+{
+    struct priv *p = f->priv;
+    if (p->require_fel) {
+        p->seek_mode = FEL_SEEK_PAIRING;
+        p->seek_pts = pts;
+    }
+}
+
+bool mp_enhancement_pair_recover_seek(struct mp_filter *f)
+{
+    struct priv *p = f->priv;
+    if (p->seek_mode != FEL_SEEK_PAIRING || !p->waiting_for_el || p->seek_timed_out)
+        return false;
+    p->seek_timed_out = true;
+    mp_filter_wakeup(f);
+    return true;
+}
+
+const char *mp_enhancement_pair_failure(struct mp_filter *f)
+{
+    struct priv *p = f->priv;
+    return p->failure;
 }
 
 struct mp_filter *mp_enhancement_pair_create(struct mp_filter *parent,

@@ -1275,6 +1275,7 @@ local function append_dolby_vision(s, track)
     local profile = track["dolby-vision-profile"]
     local source = track["source-dolby-vision-profile"] or profile
     local fel = mp.get_property_native("dolby-vision-fel-info")
+    local p81 = mp.get_property_native("dolby-vision-fel-p81-active")
     if not source and not fel then
         return
     end
@@ -1282,7 +1283,7 @@ local function append_dolby_vision(s, track)
     local route
     if fel then
         route = "P7 FEL · Dual MediaCodec + Vulkan"
-    elseif source == 7 and profile == 8 then
+    elseif p81 or (source == 7 and profile == 8) then
         route = "P7 → P8.1"
     elseif source == 7 and not profile then
         route = "P7 → HDR10 (BL)"
@@ -1294,6 +1295,11 @@ local function append_dolby_vision(s, track)
         end
     end
     append(s, route, {prefix="Dolby Vision:"})
+    local fallback = p81 and "Waiting for a matching enhancement frame" or
+                     mp.get_property("dolby-vision-fel-fallback-reason")
+    if fallback and source == 7 and not fel then
+        append(s, fallback, {prefix="FEL Fallback:"})
+    end
     if fel then
         append(s, fel["bl-decoder"], {prefix="BL Decoder:"})
         append(s, fel["el-decoder"], {prefix="EL Decoder:"})

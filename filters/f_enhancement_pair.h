@@ -42,3 +42,7 @@ struct mp_filter *mp_enhancement_pair_create(struct mp_filter *parent,
                                              struct sh_stream *el_sh,
                                              bool require_fel);
 const char *mp_enhancement_pair_get_decoder_name(struct mp_filter *f);
+bool mp_enhancement_pair_waiting(struct mp_filter *f, unsigned int *paired);
+void mp_enhancement_pair_begin_seek(struct mp_filter *f, double pts);
+bool mp_enhancement_pair_recover_seek(struct mp_filter *f);
+const char *mp_enhancement_pair_failure(struct mp_filter *f);
