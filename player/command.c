@@ -3229,6 +3229,24 @@ static int mp_property_android_surface_frame(void *ctx, struct m_property *prop,
                                    frame.token, frame.width, frame.height);
     return M_PROPERTY_OK;
 }
+
+static int mp_property_android_video_rect(void *ctx, struct m_property *prop,
+                                          int action, void *arg)
+{
+    if (action != M_PROPERTY_GET)
+        return m_property_strdup_ro(action, arg, "");
+
+    MPContext *mpctx = ctx;
+    struct vo_android_video_rect rect;
+    if (!mpctx->video_out ||
+        !vo_get_android_video_rect(mpctx->video_out, mpctx->opts->vo, &rect))
+        return M_PROPERTY_UNAVAILABLE;
+
+    char buf[72];
+    snprintf(buf, sizeof(buf), "%d:%d:%d:%d:%d:%d", rect.width, rect.height,
+             rect.rect.x0, rect.rect.y0, rect.rect.x1, rect.rect.y1);
+    return m_property_strdup_ro(action, arg, buf);
+}
 #endif
 
 static void get_frame_perf(struct mpv_node *node, struct mp_frame_perf *perf)
@@ -5232,6 +5250,7 @@ static const struct m_property mp_properties_base[] = {
         mp_property_android_video_surface_transform},
 #if HAVE_ANDROID
     {"android-video-surface-frame", mp_property_android_surface_frame},
+    {"android-video-rect", mp_property_android_video_rect},
     {"android-gpu-output-switch-supported", mp_property_android_gpu_output_switch},
 #endif
     {"vo-passes", mp_property_vo_passes},
@@ -5397,6 +5416,7 @@ static const char *const *const mp_event_property_change[] = {
       "video-dec-params", "osd-dimensions", "hwdec", "hwdec-current", "hwdec-interop",
       "window-id", "track-list", "current-tracks", "current-window-scale",
       "android-video-surface-transform-active", "android-video-surface-frame",
+      "android-video-rect",
       "motion-interpolation-info", "dolby-vision-fel-active", "dolby-vision-fel-info",
       "dolby-vision-fel-fallback-reason"),
     E(MPV_EVENT_AUDIO_RECONFIG, "audio-format", "audio-codec", "audio-bitrate",
@@ -5419,7 +5439,7 @@ static const char *const *const mp_event_property_change[] = {
     E(MP_EVENT_OSD_RESIZE, "osd-width", "osd-height", "osd-par", "osd-dimensions"),
     E(MP_EVENT_WIN_STATE, "display-names", "display-fps", "display-width",
       "display-height", "android-video-surface-transform-active",
-      "android-video-surface-frame"),
+      "android-video-surface-frame", "android-video-rect"),
     E(MP_EVENT_WIN_STATE2, "display-hidpi-scale"),
     E(MP_EVENT_FOCUS, "focused"),
     E(MP_EVENT_AMBIENT_LIGHTING_CHANGED, "ambient-light"),

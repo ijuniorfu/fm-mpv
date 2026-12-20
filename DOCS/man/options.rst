@@ -7461,7 +7461,11 @@ them.
     Needs to be set by the embedding application if the dimensions change during
     runtime (i.e. if the device is rotated), via the surfaceChanged callback.
 
-    Android with ``--gpu-context=android`` only.
+    With ``--vo=mediacodec_embed``, set this to the full viewport to obtain
+    ``android-video-rect``. Keep the viewport size independent of the video
+    Surface's placement.
+
+    Android only.
 
 ``--android-vulkan-aimagereader-backend=<auto|direct|compute|fragment>``
     Select how Android MediaCodec ``AHardwareBuffer`` frames are imported for
