@@ -7511,6 +7511,12 @@ them.
     hardware-accelerated decoder selection. MEL frames have no residual to
     reconstruct.
 
+``--android-prefer-direct-video-output=<yes|no>``
+    Prefer ``mediacodec_embed`` for Android video that can be decoded directly
+    to the embedding Surface. This requires a separate OSD Surface. If direct
+    output is unavailable, use the configured video output. Dolby Vision
+    continues to follow ``--android-dolby-vision-output``. Default: ``no``.
+
 ``--android-dolby-vision-output=<configured|direct>``
     Select how Dolby Vision video tracks are sent to an Android rendering
     surface:
