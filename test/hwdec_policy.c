@@ -9,6 +9,8 @@
 #include <stdio.h>
 #include <string.h>
 
+#define AV_NOPTS_VALUE INT64_MIN
+
 #ifndef HAVE_ANDROID
 #define HAVE_ANDROID 1
 #endif
@@ -56,6 +58,9 @@ typedef struct {
     struct { char *method_name; } hwdec;
     bool use_hwdec, hwdec_failed, hwdec_request_reinit, force_eof;
     bool hwdec_notified;
+    void *hdr10plus_bsf;
+    bool hdr10plus_failed, hdr10plus_can_synthesize;
+    int64_t hdr10plus_recovery_pts;
     enum mp_hwdec_role hwdec_role;
     int hwdec_fail_count, framedrop_flags, extra_hw_frames_hint;
 } vd_ffmpeg_ctx;
@@ -67,6 +72,7 @@ struct mp_decoder {
 struct mp_decoder_wrapper { struct mp_filter *f; };
 struct priv {
     bool is_group, locked;
+    bool hdr10plus_authored_only;
     struct mp_decoder_wrapper **children;
     int num_children, cache_lock;
     struct mp_decoder *decoder;
